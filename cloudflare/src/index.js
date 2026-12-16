@@ -1,0 +1,1 @@
+export default { async fetch(request) { const url = new URL(request.url); if (url.pathname === '/health' && request.method === 'GET') return Response.json({status:'ok', multiplayer:'not_implemented'}); return new Response('Not found', {status:404}); } };
