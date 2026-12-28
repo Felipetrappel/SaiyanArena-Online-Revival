@@ -1,11 +1,13 @@
 // Saiyan Arena • only the account service speaks HTTPS. Matches still use Unity/uLink.
 import { DurableObject } from "cloudflare:workers";
-import { pbkdf2Sync, randomBytes, timingSafeEqual, createHash } from "node:crypto";
+import { scryptSync, pbkdf2Sync, randomBytes, timingSafeEqual, createHash } from "node:crypto";
 import { Buffer } from "node:buffer";
 
 const SERVICE = "saiyan-arena-online-revival";
 const SESSION_MS = 12 * 60 * 60 * 1000;
-const ITERATIONS = 600000;
+// Derive inside the Durable Object, with bounded memory per call.
+const KDF = "scrypt-v1";
+const SCRYPT = {N:16384, r:8, p:5, maxmem:24*1024*1024};
 const MAX_BODY = 2048;
 const OPTIONS = {
   "Cache-Control":"private, no-store, max-age=0",
@@ -58,7 +60,13 @@ export class ArenaAccount extends DurableObject {
     if(create && account)return {error:"name_taken"};
     if(account && account.until>now)return {error:"try_later"};
     const salt=account?.salt??randomBytes(24).toString("hex");
-    const derived=pbkdf2Sync(password,Buffer.from(salt,"hex"),account?.rounds??ITERATIONS,32,"sha256");
+    const bytes=Buffer.from(salt,"hex");
+    let derived;
+    try{
+      if(!account || account.kdf===KDF)derived=scryptSync(password,bytes,32,SCRYPT);
+      else if(account.rounds===600000 && !account.kdf)derived=pbkdf2Sync(password,bytes,600000,32,"sha256");
+      else return {error:"storage"};
+    }catch{return {error:"derivation"};}
     try {
       if(!create){
         if(!account)return {error:"bad_credentials"};
@@ -69,7 +77,7 @@ export class ArenaAccount extends DurableObject {
           return {error:"bad_credentials"};
         }
       } else {
-        account={id:crypto.randomUUID(),name:display,created:now,salt,rounds:ITERATIONS,
+        account={id:crypto.randomUUID(),name:display,created:now,salt,kdf:KDF,
           verifier:derived.toString("hex"),sessions:[]};
       }
       account.misses=0;account.start=now;account.until=0;
@@ -100,7 +108,7 @@ async function route(request,env){
   if(path==="/health"){
     if(!["GET","HEAD"].includes(request.method))return fail("method",405,{Allow:"GET, HEAD"});
     const ready=!!(env.ACCOUNTS && env.AUTH_LIMIT && env.SIGNUP_LIMIT);
-    const body={service:SERVICE,client:"58.10",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:"not_implemented"};
+    const body={service:SERVICE,client:"58.10",revision:2,status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:"not_implemented"};
     return request.method==="HEAD"?new Response(null,{status:ready?200:503,headers:OPTIONS}):json(body,ready?200:503);
   }
   const register=path==="/v1/register";
@@ -120,6 +128,8 @@ async function route(request,env){
     const result=await env.ACCOUNTS.get(slot).authenticate(register,info.name,info.password);
     if(result.error==="name_taken")return fail("name_taken",409);
     if(result.error==="try_later")return limit();
+    if(result.error==="derivation" || result.error==="storage")
+      return fail("temporarily_unavailable",503,{"Retry-After":"30","X-Arena-Stage":result.error});
     if(result.error)return denied();
     const {id,name,key,expires}=result;
     return json({id,name,token:slot.toString()+"."+key,expires},register?201:200);
