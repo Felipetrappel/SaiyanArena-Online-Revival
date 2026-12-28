@@ -100,7 +100,7 @@ async function route(request,env){
   if(path==="/health"){
     if(!["GET","HEAD"].includes(request.method))return fail("method",405,{Allow:"GET, HEAD"});
     const ready=!!(env.ACCOUNTS && env.AUTH_LIMIT && env.SIGNUP_LIMIT);
-    const body={service:SERVICE,status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:"not_implemented"};
+    const body={service:SERVICE,client:"58.10",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:"not_implemented"};
     return request.method==="HEAD"?new Response(null,{status:ready?200:503,headers:OPTIONS}):json(body,ready?200:503);
   }
   const register=path==="/v1/register";

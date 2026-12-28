@@ -18,7 +18,10 @@ async function call(path,expected,body,token,method=body?"POST":"GET",type="appl
   n++;
   return text?JSON.parse(text):{};
 }
-assert.equal((await call("/health",200)).accounts,"v1");
+const health=await call("/health",200);
+assert.equal(health.accounts,"v1");
+assert.equal(health.client,"58.10");
+assert.equal(health.service,"saiyan-arena-online-revival");
 await call("/v1/login",405);
 await call("/v1/bad",404);
 await call("/v1/register",400,{...account,admin:true});
