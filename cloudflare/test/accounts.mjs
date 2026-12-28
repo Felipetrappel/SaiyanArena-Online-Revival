@@ -1,0 +1,46 @@
+// Run in a disposable local Wrangler environment. No production writes.
+import assert from "node:assert/strict";
+import {randomBytes} from "node:crypto";
+const endpoint=new URL(process.env.ARENA_LOCAL||"http://127.0.0.1:8913");
+if(!["127.0.0.1","localhost","[::1]"].includes(endpoint.hostname))throw Error("Local tests only");
+const nonce=randomBytes(3).toString("hex");
+const name="Á"+nonce, password=randomBytes(24).toString("base64");
+const account={name,password};
+let n=0;
+async function call(path,expected,body,token,method=body?"POST":"GET",type="application/json") {
+  const headers={"Content-Type":type};
+  if(token)headers.Authorization="Bearer "+token;
+  const r=await fetch(new URL(path,endpoint),{method,body:body?JSON.stringify(body):undefined,headers,redirect:"error"});
+  const text=await r.text();
+  assert(text.indexOf(password)===-1);
+  assert.match(r.headers.get("cache-control")||"",/no-store/);
+  assert.equal(r.status,expected,path+" got "+r.status+" instead of "+expected);
+  n++;
+  return text?JSON.parse(text):{};
+}
+assert.equal((await call("/health",200)).accounts,"v1");
+await call("/v1/login",405);
+await call("/v1/bad",404);
+await call("/v1/register",400,{...account,admin:true});
+await call("/v1/login?username=invalid",400);
+await call("/v1/register",400,{...account,name:"<x>"});
+await call("/v1/register",400,{...account,password:"short"});
+await call("/v1/register",415,account,null,"POST","text/plain");
+await call("/v1/register",413,{...account,name:"a".repeat(2200)});
+const a=await call("/v1/register",201,account);
+assert.equal(a.name,name);
+assert.match(a.token,/^[a-f0-9]{64}\.[a-f0-9]{64}$/);
+const variant="  "+name.toLowerCase().normalize("NFD")+"  ";
+await call("/v1/register",409,{...account,name:variant});
+await call("/v1/login",401,{...account,password:"wrong-password"});
+const b=await call("/v1/login",200,{...account,name:variant});
+assert.equal(a.id,b.id);
+assert.equal(a.name,b.name);
+assert.notEqual(a.token,b.token);
+assert.equal((await call("/v1/me",200,null,b.token)).name,name);
+await call("/v1/logout",200,null,b.token,"POST");
+await call("/v1/me",401,null,b.token);
+assert.equal((await call("/v1/me",200,null,a.token)).id,a.id);
+await call("/v1/me",401);
+await call("/v1/logout",200,null,a.token,"POST");
+console.log("PASS",n,"checks including duplicate protection, login, multiple sessions and revocation");

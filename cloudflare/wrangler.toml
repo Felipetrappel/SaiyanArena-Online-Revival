@@ -1,3 +1,24 @@
 name = "saiyan-arena-online-revival"
 main = "src/index.js"
 compatibility_date = "2026-12-16"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+
+[[durable_objects.bindings]]
+name = "ACCOUNTS"
+class_name = "ArenaAccount"
+
+[[migrations]]
+tag = "arena-accounts-v1"
+new_sqlite_classes = ["ArenaAccount"]
+
+[[ratelimits]]
+name = "AUTH_LIMIT"
+namespace_id = "5890101"
+simple = { limit = 20, period = 60 }
+
+[[ratelimits]]
+name = "SIGNUP_LIMIT"
+namespace_id = "5890102"
+simple = { limit = 5, period = 60 }
