@@ -22,3 +22,16 @@ simple = { limit = 20, period = 60 }
 name = "SIGNUP_LIMIT"
 namespace_id = "5890102"
 simple = { limit = 5, period = 60 }
+
+[[durable_objects.bindings]]
+name = "WORLDS"
+class_name = "ArenaWorld"
+
+[[migrations]]
+tag = "arena-worlds-v1"
+new_sqlite_classes = ["ArenaWorld"]
+
+[[ratelimits]]
+name = "PLAY_LIMIT"
+namespace_id = "5890103"
+simple = { limit = 60, period = 60 }

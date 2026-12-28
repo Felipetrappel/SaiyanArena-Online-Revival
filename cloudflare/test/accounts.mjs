@@ -20,7 +20,7 @@ async function call(path,expected,body,token,method=body?"POST":"GET",type="appl
 }
 const health=await call("/health",200);
 assert.equal(health.accounts,"v1");
-assert.equal(health.client,"58.10");
+assert.equal(health.client,"58.11");
 assert.equal(health.service,"saiyan-arena-online-revival");
 await call("/v1/login",405);
 await call("/v1/bad",404);

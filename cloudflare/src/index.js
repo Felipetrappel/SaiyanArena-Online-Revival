@@ -1,4 +1,5 @@
-// Saiyan Arena • only the account service speaks HTTPS. Matches still use Unity/uLink.
+// HTTPS accounts and authenticated real-time rooms.
+export { ArenaWorld } from "./world.js";
 import { DurableObject } from "cloudflare:workers";
 import { scryptSync, pbkdf2Sync, randomBytes, timingSafeEqual, createHash } from "node:crypto";
 import { Buffer } from "node:buffer";
@@ -107,19 +108,24 @@ async function route(request,env){
   const path=url.pathname;
   if(path==="/health"){
     if(!["GET","HEAD"].includes(request.method))return fail("method",405,{Allow:"GET, HEAD"});
-    const ready=!!(env.ACCOUNTS && env.AUTH_LIMIT && env.SIGNUP_LIMIT);
-    const body={service:SERVICE,client:"58.10",revision:2,status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:"not_implemented"};
+    const ready=!!(env.ACCOUNTS && env.AUTH_LIMIT && env.SIGNUP_LIMIT && env.WORLDS && env.PLAY_LIMIT);
+    const body={service:SERVICE,client:"58.11",revision:3,status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
     return request.method==="HEAD"?new Response(null,{status:ready?200:503,headers:OPTIONS}):json(body,ready?200:503);
+  }
+  const play=/^\/v1\/play\/([123])$/.exec(path);
+  const world=n=>env.WORLDS.get(env.WORLDS.idFromName("br-v1:"+n),{locationHint:"sam"});
+  if(path==="/v1/servers" && request.method==="GET"){
+    return json({servers:await Promise.all([1,2,3].map(async br=>({br,...await world(br).status()})))});
   }
   const register=path==="/v1/register";
   const login=path==="/v1/login";
   const me=path==="/v1/me";
   const logout=path==="/v1/logout";
-  if(!register && !login && !me && !logout)return fail("not_found",404);
-  const allowed=me?"GET":"POST";
+  if(!play && !register && !login && !me && !logout)return fail("not_found",404);
+  const allowed=me||play?"GET":"POST";
   if(request.method!==allowed)return fail("method",405,{Allow:allowed});
   const ip=request.headers.get("CF-Connecting-IP")||"local";
-  if(!(await env.AUTH_LIMIT.limit({key:"sa:"+ip})).success)return limit();
+  if(!(await (play?env.PLAY_LIMIT:env.AUTH_LIMIT).limit({key:"sa:"+ip})).success)return limit();
   if(register || login) {
     const info=await readFields(request);
     if(info instanceof Response)return info;
@@ -140,6 +146,14 @@ async function route(request,env){
   try{slot=env.ACCOUNTS.idFromString(auth[1]);}catch{return denied();}
   const profile=await env.ACCOUNTS.get(slot).session(auth[2],logout);
   if(!profile)return denied();
+  if(play){
+    if(request.headers.get("Upgrade")?.toLowerCase()!=="websocket")return fail("use_websocket",426);
+    // Never forward a client-supplied player ID or the session key to the room.
+    return world(play[1]).fetch("https://arena/"+play[1],{headers:{
+      Upgrade:"websocket","X-Player":profile.id,"X-Display":encodeURIComponent(profile.name),
+      "X-Expires":String(profile.expires)
+    }});
+  }
   return logout?json({ok:true}):json(profile);
 }
 
