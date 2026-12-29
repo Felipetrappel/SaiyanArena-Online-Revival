@@ -21,7 +21,10 @@ export class ClassicArena extends DurableObject{
   async fetch(req){
     const id=req.headers.get('X-Player'),name=decodeURIComponent(req.headers.get('X-Display')||''),expiry=Number(req.headers.get('X-Expires'));
     if(!id||!name||!(expiry>Date.now()))return new Response(null,{status:401});
-    const old=this.peers.get(id);if(old)this.drop(old);
+    const old=this.peers.get(id);
+    if(old?.r && old.ws.readyState===1 && old.expiry>Date.now() && Date.now()-old.last<18000)
+      return new Response(null,{status:409});
+    if(old)this.drop(old);
     if(this.peers.size>=128)return new Response(null,{status:503});
     const [client,ws]=Object.values(new WebSocketPair());
     ws.accept();
@@ -59,7 +62,7 @@ export class ClassicArena extends DurableObject{
   }
   leave(p){
     const r=p.r;if(!r)return;
-    r.members.delete(p);p.r=null;p.avatar=null;p.ready=false;
+    r.members.delete(p);p.r=null;p.avatar=null;p.motion=null;p.ready=false;
     if(!r.members.size)this.rooms.delete(r.id);
     else broadcast(r,"D"+p.n);
     this.changed();send(p,"Q")
@@ -68,7 +71,10 @@ export class ClassicArena extends DurableObject{
     if(this.peers.get(p.id)!==p)return;
     const now=Date.now();
     if(now-p.window>=1000){p.window=now;p.ops=0}
-    if(++p.ops>50||typeof s!=="string"||s.length>3072||/[\r\n]/.test(s))return this.drop(p);
+    if(typeof s!=="string"||s.length>3072||/[\r\n]/.test(s))return this.drop(p);
+    // Do not evict players on a burst of queued movement after a network stall.
+    if(++p.ops>160)return;
+    if(p.ops>50&&(s[0]==="M"||s[0]==="F"))return;
     p.last=now;
     let op=s[0],arg=s.slice(1),r=p.r;
     if(op==="K")return send(p,"K");
@@ -97,33 +103,47 @@ export class ClassicArena extends DurableObject{
       p.watchUntil=0;p.previous=null;r.members.add(p);p.r=r;this.changed();p.ready=false;p.respawn=0;
       return send(p,"R"+r.id+"|"+r.members.size+"|"+r.args[3])
     }
-    if(op==="A"){
-      p.ready=true;send(p,"A"+r.members.size+"|"+r.args[3]);
-      for(const u of r.members)if(u.avatar && u!==p)send(p,u.avatar);
+    if(op==="A"||op==="W"&&p.ready){
+      if(op==="A"&&!p.ready){
+        p.ready=true;send(p,"A"+r.members.size+"|"+r.args[3]);
+      }else if(now-(p.snapshotAt||0)<1500)return;
+      p.snapshotAt=now;
+      for(const u of r.members)if(u.avatar&&u!==p){
+        send(p,u.avatar);
+        if(u.motion)send(p,u.motion);
+      }
       return
     }
     if(!p.ready)return;
     if(op==="P"&&!p.avatar&&now>=p.respawn){
       const a=JSON.parse(arg),raw=JSON.parse(a[0]);
-      const clean={};
-      for(const k of ["selectedCharacterID","selectedAlternative","selectedCharacterTransformations","selectedColorID","selectedCharacterSkin"]){
-        const n=raw[k]??0;
+      if(!raw||typeof raw!=="object"||Array.isArray(raw))return send(p,"EProfile");
+      // Unity PlayerProperties and AttributesAdicional have explicit JsonProperty names.
+      const clean={AT:{}};
+      for(const [k,key] of Object.entries({C:"selectedCharacterID",A:"selectedAlternative",T:"selectedCharacterTransformations",Cr:"selectedColorID",S:"selectedCharacterSkin"})){
+        const n=raw[k]??raw[key]??0;
         if(!Number.isInteger(n)||n< -1||n>1024)return send(p,"EProfile");
         clean[k]=n;
       }
-      clean.attributesAdicional={};
-      for(const [k,v] of Object.entries(raw.attributesAdicional||{}))if(/^adicional[A-Za-z]+$/.test(k)&&Number.isFinite(v)&&v>=0&&v<=1000)clean.attributesAdicional[k]=v;
+      const stats=raw.AT??raw.attributesAdicional??{};
+      for(const [k,key] of Object.entries({DA:"adicionalDamage",DE:"adicionalDefense",KI:"adicionalKi",KIB:"adicionalKiBlast",SP:"adicionalSpeed",ESP:"adicionalEspecialSpeed"})){
+        const v=stats[k]??stats[key]??0;
+        clean.AT[k]=Number.isFinite(v)&&v>=0&&v<=1000?v:0;
+      }
+      p.motion=null;
       p.avatar="P"+p.n+"|"+p.name+"|"+(int(a[2],255)?a[2]:0)+"|"+(int(a[3],255)?a[3]:0)+"|"+JSON.stringify(clean);
       for(const other of r.members)if(other.ready)send(other,p.avatar);
     }
     if(!p.avatar)return;
     if(op==="M"&&arg.length<300){
       const a=arg.split("|");
-      if(a.length===8&&a.slice(0,7).every(x=>Number.isFinite(+x)&&Math.abs(+x)<100000)&&safe(a[7],128))
-        broadcast(r,"M"+p.n+"|"+arg,p)
+      if(a.length===8&&a.slice(0,7).every(x=>Number.isFinite(+x)&&Math.abs(+x)<100000)&&safe(a[7],128)){
+        p.motion="M"+p.n+"|"+arg;
+        for(const u of r.members)if(u!==p&&u.ready)send(u,p.motion);
+      }
     }else if(op==="F"&&(!p.shot || now-p.shot>75)){p.shot=now;broadcast(r,"F"+p.n,p)}
     else if(op==="D"){
-      p.avatar=null;p.respawn=now+1000;broadcast(r,"D"+p.n)
+      p.avatar=null;p.motion=null;p.respawn=now+1000;broadcast(r,"D"+p.n)
     }
   }
 }
