@@ -6,7 +6,14 @@ function send(p,s){try{p.ws.send(s)}catch{}}
 function broadcast(r,s,except){for(const p of r.members)if(p!==except)send(p,s)}
 function props(r){
   const [roomName,,roomMap,roomMaxPlayers,roomGameMode,roomMatch,roomCharacterType,roomCanFly,roomGadgets,roomOozaru,,,roomGameType]=r.args;
-  return {roomName,roomPassword:"",roomMap,roomMaxPlayers,roomGameMode,roomMatch,roomCharacterType,roomCanFly,roomGadgets,roomOozaru,roomGameType,groupID:r.id,roomCurrentPlayers:r.members.size,roomApostaValue:0,roomDiamondType:0};
+  const room={roomName,roomPassword:"",roomMap,roomMaxPlayers,roomGameMode,roomMatch,roomCharacterType,roomCanFly,roomGadgets,roomOozaru,roomGameType,groupID:r.id,roomCurrentPlayers:r.members.size,roomApostaValue:0,roomDiamondType:0};
+  // Unity's RoomProps uses explicit JsonProperty aliases. Keep descriptive
+  // names for other consumers and derive both formats from the same snapshot.
+  return {...room,N:room.roomName,P:room.roomPassword,GM:room.roomGameMode,
+    MT:room.roomMatch,CT:room.roomCharacterType,M:room.roomMap,ID:room.groupID,
+    MP:room.roomMaxPlayers,CP:room.roomCurrentPlayers,CF:room.roomCanFly,
+    G:room.roomGadgets,O:room.roomOozaru,GT:room.roomGameType,
+    V:room.roomApostaValue,DT:room.roomDiamondType};
 }
 export class ClassicArena extends DurableObject{
   constructor(ctx,env){super(ctx,env);this.peers=new Map();this.rooms=new Map();this.next=0}
