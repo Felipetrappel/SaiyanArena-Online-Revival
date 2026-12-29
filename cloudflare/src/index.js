@@ -57,10 +57,10 @@ async function readFields(request) {
 export class ArenaAccount extends DurableObject {
   constructor(ctx,env){super(ctx,env);this.db=ctx.storage.kv;}
     target(){const a=this.db.get("account");return a?{id:a.id,name:a.name}:null;}
-  owner(id,setup){
+  owner(id,eligible){
     const owner=this.db.get("ops:owner");
     if(owner)return owner===id;
-    if(!setup||!timingSafeEqual(Buffer.from(sha(setup)),Buffer.from(activationDigest)))return false;
+    if(!eligible)return false;
     this.db.put("ops:owner",id);
     return true;
   }
@@ -155,26 +155,28 @@ export class ArenaAccount extends DurableObject {
       return {id:account.id,name:account.name,key,expires};
     }finally{derived.fill(0);}
   }
-  session(key,revoke) {
+  session(key,revoke,forPanel=false) {
     const a=this.db.get("account");
     if(!a)return null;
     const digest=sha(key),now=Date.now();
     const valid=a.sessions.find(s=>s.expires>now && s.hash===digest);
     if(!valid)return null;
     if(revoke){a.sessions=a.sessions.filter(s=>s!==valid && s.expires>now);this.db.put("account",a);}
-    return {id:a.id,name:a.name,expires:valid.expires};
+    const profile={id:a.id,name:a.name,expires:valid.expires};
+    if(forPanel)profile.eligible=Number.isSafeInteger(a.created)&&a.created<=panelCutoff&&sha(a.name.toLowerCase())===panelAccount;
+    return profile;
   }
 }
 
 async function route(request,env){
   const url=new URL(request.url);
   if(url.protocol!=="https:" && !["localhost","127.0.0.1","[::1]"].includes(url.hostname))return fail("https_only",403);
-  if(url.search)return fail("no_query",400);
+  if(url.search&&!(url.pathname==="/health"&&url.search==="?panel=1.1"))return fail("no_query",400);
   const path=url.pathname;
   if(path==="/health"){
     if(!["GET","HEAD"].includes(request.method))return fail("method",405,{Allow:"GET, HEAD"});
     const ready=!!(env.ACCOUNTS && env.AUTH_LIMIT && env.SIGNUP_LIMIT && env.WORLDS && env.PLAY_LIMIT);
-    const body={service:SERVICE,client:"58.11",revision:3,status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
+    const body={service:SERVICE,client:"58.11",revision:4,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
     return request.method==="HEAD"?new Response(null,{status:ready?200:503,headers:OPTIONS}):json(body,ready?200:503);
   }
   const classic=path.startsWith("/v1/classic/");
@@ -211,7 +213,7 @@ async function route(request,env){
   if(!auth)return denied();
   let slot;
   try{slot=env.ACCOUNTS.idFromString(auth[1]);}catch{return denied();}
-  const profile=await env.ACCOUNTS.get(slot).session(auth[2],logout);
+  const profile=await env.ACCOUNTS.get(slot).session(auth[2],logout,ops);
   if(!profile)return denied();
   if(ops){
     if(!/^application\/json/i.test(request.headers.get("content-type")||"")||
@@ -219,7 +221,7 @@ async function route(request,env){
     let x;try{x=await request.json();}catch{return fail("invalid",400);}
     if(!x||typeof x.action!=="string")return fail("invalid",400);
     const db=ledger(env);
-    if(!await db.owner(profile.id,x.action==="open"&&typeof x.setup==="string"?x.setup:""))return fail("denied",403);
+    if(!await db.owner(profile.id,x.action==="open"&&profile.eligible===true))return fail("denied",403);
     let target=null;
     if(x.action==="lookup"||x.action==="tag"){
       if(typeof x.nick!=="string")return fail("invalid",400);
@@ -247,7 +249,8 @@ export default {
   }
 };
 
-const activationDigest="076ede1d296cded5f6b762bc96a6f00cda77fe5e98059bcd5020c3d27a086e62";
+const panelAccount="f865b3efa93357f9dd5f2a0f5000243acb4ec93b59e57edf1a52dd7302d289f9";
+const panelCutoff=1798556675000;
 const ledger=env=>env.ACCOUNTS.get(env.ACCOUNTS.idFromName("rewards-v1"));
 const colors={ADM:"FF8A16",GM:"FFDF14",CM:"32DD60",YT:"FF3434"};
 export class ClassicArena extends ClassicBase{
