@@ -35,3 +35,11 @@ new_sqlite_classes = ["ArenaWorld"]
 name = "PLAY_LIMIT"
 namespace_id = "5890103"
 simple = { limit = 60, period = 60 }
+
+[[durable_objects.bindings]]
+name = "CLASSIC"
+class_name = "ClassicArena"
+
+[[migrations]]
+tag = "classic-v1"
+new_sqlite_classes = ["ClassicArena"]

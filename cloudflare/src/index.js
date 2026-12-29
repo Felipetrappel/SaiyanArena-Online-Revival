@@ -1,4 +1,5 @@
 // HTTPS accounts and authenticated real-time rooms.
+export { ClassicArena } from "./classic.js";
 export { ArenaWorld } from "./world.js";
 import { DurableObject } from "cloudflare:workers";
 import { scryptSync, pbkdf2Sync, randomBytes, timingSafeEqual, createHash } from "node:crypto";
@@ -112,7 +113,8 @@ async function route(request,env){
     const body={service:SERVICE,client:"58.11",revision:3,status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
     return request.method==="HEAD"?new Response(null,{status:ready?200:503,headers:OPTIONS}):json(body,ready?200:503);
   }
-  const play=/^\/v1\/play\/([123])$/.exec(path);
+  const classic=path.startsWith("/v1/classic/");
+  const play=/^\/v1\/(?:classic|play)\/([123])$/.exec(path);
   const world=n=>env.WORLDS.get(env.WORLDS.idFromName("br-v1:"+n),{locationHint:"sam"});
   if(path==="/v1/servers" && request.method==="GET"){
     return json({servers:await Promise.all([1,2,3].map(async br=>({br,...await world(br).status()})))});
@@ -149,7 +151,8 @@ async function route(request,env){
   if(play){
     if(request.headers.get("Upgrade")?.toLowerCase()!=="websocket")return fail("use_websocket",426);
     // Never forward a client-supplied player ID or the session key to the room.
-    return world(play[1]).fetch("https://arena/"+play[1],{headers:{
+    const arena=classic?env.CLASSIC.get(env.CLASSIC.idFromName("classic-v1:"+play[1]),{locationHint:"sam"}):world(play[1]);
+    return arena.fetch("https://arena/"+play[1],{headers:{
       Upgrade:"websocket","X-Player":profile.id,"X-Display":encodeURIComponent(profile.name),
       "X-Expires":String(profile.expires)
     }});
