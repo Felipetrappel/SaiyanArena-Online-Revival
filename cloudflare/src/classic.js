@@ -35,12 +35,27 @@ export class ClassicArena extends DurableObject{
     try{p.ws.close(1000,"bye")}catch{}
     if(!this.peers.size){clearInterval(this.timer);this.timer=null}
   }
+  publicList(){
+    return "L"+JSON.stringify(Array.from(this.rooms.values()).filter(r=>r.members.size>0&&r.members.size<r.args[3]).reverse().map(props));
+  }
+  changed(){
+    if(this.notifyTimer)return;
+    this.notifyTimer=setTimeout(()=>{
+      this.notifyTimer=null;
+      const now=Date.now(),data=this.publicList();
+      for(const peer of this.peers.values()){
+        if(!peer.r&&peer.watchUntil>now&&peer.expiry>now&&peer.previous!==data){
+          peer.previous=data;send(peer,data);
+        }
+      }
+    },75);
+  }
   leave(p){
     const r=p.r;if(!r)return;
     r.members.delete(p);p.r=null;p.avatar=null;p.ready=false;
     if(!r.members.size)this.rooms.delete(r.id);
     else broadcast(r,"D"+p.n);
-    send(p,"Q")
+    this.changed();send(p,"Q")
   }
   input(p,s){
     if(this.peers.get(p.id)!==p)return;
@@ -52,9 +67,15 @@ export class ClassicArena extends DurableObject{
     if(op==="K")return send(p,"K");
     if(op==="Q")return this.leave(p);
     if(!r){
-      if(op==="L" && (!p.listAt || now-p.listAt>=200)){
+      if(op==="U"){p.watchUntil=0;p.previous=null;return}
+      if(op==="L"){
+        const open=arg==="Open";
+        p.watchUntil=open?now+7500:0;
+        if(p.listAt&&now-p.listAt<150&&p.lastTab===arg)return;
+        p.lastTab=arg;
         p.listAt=now;
-        return send(p,"L"+JSON.stringify(arg==="Open"?Array.from(this.rooms.values(),props):[]))
+        p.previous=open?this.publicList():"L[]";
+        return send(p,p.previous)
       }
       if(op==="C"){
         const a=JSON.parse(arg);
@@ -66,7 +87,7 @@ export class ClassicArena extends DurableObject{
       }else if(op==="J")r=this.rooms.get(Number(arg));
       else return;
       if(!r||r.members.size>=r.args[3])return send(p,"EFull");
-      r.members.add(p);p.r=r;p.ready=false;p.respawn=0;
+      p.watchUntil=0;p.previous=null;r.members.add(p);p.r=r;this.changed();p.ready=false;p.respawn=0;
       return send(p,"R"+r.id+"|"+r.members.size+"|"+r.args[3])
     }
     if(op==="A"){
