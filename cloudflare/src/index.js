@@ -1,5 +1,5 @@
 // HTTPS accounts and authenticated real-time rooms.
-export { ClassicArena } from "./classic.js";
+import { ClassicArena as ClassicBase } from "./classic.js";
 export { ArenaWorld } from "./world.js";
 import { DurableObject } from "cloudflare:workers";
 import { scryptSync, pbkdf2Sync, randomBytes, timingSafeEqual, createHash } from "node:crypto";
@@ -56,6 +56,70 @@ async function readFields(request) {
 // registrations cannot both claim the same name. No plaintext password is persisted.
 export class ArenaAccount extends DurableObject {
   constructor(ctx,env){super(ctx,env);this.db=ctx.storage.kv;}
+    target(){const a=this.db.get("account");return a?{id:a.id,name:a.name}:null;}
+  owner(id,setup){
+    const owner=this.db.get("ops:owner");
+    if(owner)return owner===id;
+    if(!setup||!timingSafeEqual(Buffer.from(sha(setup)),Buffer.from(activationDigest)))return false;
+    this.db.put("ops:owner",id);
+    return true;
+  }
+  wallet(id){
+    return this.db.get("w:"+id)||{role:"",bonus:0,earned:0,chars:[]};
+  }
+  manage(actor,x,target){
+    if(this.db.get("ops:owner")!==actor)return {error:"denied"};
+    const num=(v,min,max)=>Number.isSafeInteger(v)&&v>=min&&v<=max;
+    if(x.action==="open")return {ok:true};
+    if(x.action==="issue"){
+      if(!num(x.amount,0,999999999)||!num(x.character,-1,46)||(!x.amount&&x.character===-1)||
+       !num(x.limit,1,100000)||!num(x.days,1,365))return {error:"invalid"};
+      let code;
+      do{code=randomBytes(5).toString("hex").toUpperCase()}while(this.db.get("c:"+code));
+      const end=Date.now()+x.days*86400000;
+      this.db.put("c:"+code,{actor,end,left:x.limit,amount:x.amount,character:x.character});
+      return {code,end};
+    }
+    if(!target)return {error:"missing"};
+    const w=this.wallet(target.id);
+    if(x.action==="tag"){
+      if(!["","ADM","GM","CM","YT"].includes(x.role)||!num(x.amount,0,999999999)||
+       (x.role==="CM"&&!x.amount))return {error:"invalid"};
+      w.role=x.role;w.bonus=x.role==="ADM"?999999999:["GM","CM"].includes(x.role)?x.amount:0;
+      this.db.put("w:"+target.id,w);
+      this.db.put("audit:"+crypto.randomUUID(),{actor,target:target.id,role:w.role,bonus:w.bonus,at:Date.now()});
+    }else if(x.action!=="lookup")return {error:"invalid"};
+    return {name:target.name,role:w.role,bonus:w.bonus,earned:w.earned};
+  }
+  benefits(id,cmd){
+    // All writes in this method share one SQLite-backed Durable Object turn.
+    return this.ctx.storage.transactionSync(()=>{
+      const w=this.wallet(id);
+      let status="SYNC";
+      if(cmd.startsWith("R")){
+        const code=cmd.slice(1), key="c:"+code, used="u:"+code+":"+id;
+        const c=/^[A-F0-9]{10}$/.test(code)?this.db.get(key):null;
+        if(!c)status="INVALID";
+        else if(this.db.get(used))status="USED";
+        else if(c.end<=Date.now()||c.left<=0)status="EXPIRED";
+        else if(c.amount+w.earned>999999999)status="LIMIT";
+        else if(!c.amount&&w.chars.includes(c.character))status="OWNED";
+        else{
+          w.earned+=c.amount;
+          if(c.character>=0&&!w.chars.includes(c.character))w.chars.push(c.character);
+          c.left--;this.db.put(key,c);this.db.put(used,Date.now());this.db.put("w:"+id,w);
+          status="OK";
+        }
+      }else if(cmd==="S"){
+        if(w.role!=="ADM"){
+          if(w.bonus>0)w.bonus--;else if(w.earned>0)w.earned--;else status="EMPTY";
+          this.db.put("w:"+id,w);
+        }
+        if(status!=="EMPTY")status="SPENT";
+      }
+      return {...w,status};
+    });
+  }
   authenticate(create,display,password) {
     const now=Date.now();
     let account=this.db.get("account");
@@ -123,7 +187,8 @@ async function route(request,env){
   const login=path==="/v1/login";
   const me=path==="/v1/me";
   const logout=path==="/v1/logout";
-  if(!play && !register && !login && !me && !logout)return fail("not_found",404);
+  const ops=path==="/v1/ops";
+  if(!ops && !play && !register && !login && !me && !logout)return fail("not_found",404);
   const allowed=me||play?"GET":"POST";
   if(request.method!==allowed)return fail("method",405,{Allow:allowed});
   const ip=request.headers.get("CF-Connecting-IP")||"local";
@@ -148,6 +213,21 @@ async function route(request,env){
   try{slot=env.ACCOUNTS.idFromString(auth[1]);}catch{return denied();}
   const profile=await env.ACCOUNTS.get(slot).session(auth[2],logout);
   if(!profile)return denied();
+  if(ops){
+    if(!/^application\/json/i.test(request.headers.get("content-type")||"")||
+       !(Number(request.headers.get("content-length"))>0&&Number(request.headers.get("content-length"))<=2048))return fail("invalid",400);
+    let x;try{x=await request.json();}catch{return fail("invalid",400);}
+    if(!x||typeof x.action!=="string")return fail("invalid",400);
+    const db=ledger(env);
+    if(!await db.owner(profile.id,x.action==="open"&&typeof x.setup==="string"?x.setup:""))return fail("denied",403);
+    let target=null;
+    if(x.action==="lookup"||x.action==="tag"){
+      if(typeof x.nick!=="string")return fail("invalid",400);
+      target=await env.ACCOUNTS.get(env.ACCOUNTS.idFromName("v1:"+x.nick.normalize("NFKC").trim().toLowerCase())).target();
+    }
+    const result=await db.manage(profile.id,x,target);
+    return json(result,result.error?400:200);
+  }
   if(play){
     if(request.headers.get("Upgrade")?.toLowerCase()!=="websocket")return fail("use_websocket",426);
     // Never forward a client-supplied player ID or the session key to the room.
@@ -166,3 +246,28 @@ export default {
     catch{return fail("temporarily_unavailable",503,{"Retry-After":"30"});}
   }
 };
+
+const activationDigest="076ede1d296cded5f6b762bc96a6f00cda77fe5e98059bcd5020c3d27a086e62";
+const ledger=env=>env.ACCOUNTS.get(env.ACCOUNTS.idFromName("rewards-v1"));
+const colors={ADM:"FF8A16",GM:"FFDF14",CM:"32DD60",YT:"FF3434"};
+export class ClassicArena extends ClassicBase{
+  constructor(ctx,env){super(ctx,env);this.bindings=env;}
+  input(p,s){
+    if(typeof s!=="string"||!s.startsWith("B"))return super.input(p,s);
+    if(this.peers.get(p.id)!==p||p.expiry<=Date.now()||s.length>32)return;
+    const now=Date.now();
+    if(!p.btime||now-p.btime>=60000){p.btime=now;p.bcount=0;}
+    if(++p.bcount>60)return;
+    if(!p.attemptAt||now-p.attemptAt>=60000){p.attemptAt=now;p.attempts=0;}
+    if(s.startsWith("BR")&&++p.attempts>8){p.ws.send("ZLIMIT");return;}
+    p.last=now;
+    p.sync=(p.sync||Promise.resolve()).then(async()=>{
+      if(this.peers.get(p.id)!==p)return;
+      const w=await ledger(this.bindings).benefits(p.id,s.slice(1));
+      if(this.peers.get(p.id)!==p)return;
+      p.originalName=p.originalName||p.name;
+      p.name=w.role?"<color=#"+colors[w.role]+">["+w.role+"]</color> "+p.originalName:p.originalName;
+      p.ws.send(["B"+w.status,w.role,w.bonus,w.earned,w.chars.join(",")].join("|"));
+    }).catch(()=>{try{p.ws.send("ZERROR")}catch{}});
+  }
+}
