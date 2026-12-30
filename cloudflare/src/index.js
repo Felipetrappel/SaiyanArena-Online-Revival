@@ -58,7 +58,7 @@ async function readFields(request) {
 // registrations cannot both claim the same name. No plaintext password is persisted.
 export class ArenaAccount extends DurableObject {
   constructor(ctx,env){super(ctx,env);this.db=ctx.storage.kv;}
-    target(){const a=this.db.get("account");return a?{id:a.id,name:a.name}:null;}
+    target(){const a=this.db.get("account");return a?{id:a.id,name:a.name,created:a.created,access:a.access||[]}:null;}
   owner(id,eligible){
     const owner=this.db.get("ops:owner");
     if(owner)return owner===id;
@@ -69,7 +69,19 @@ export class ArenaAccount extends DurableObject {
   wallet(id){
     return this.db.get("w:"+id)||{role:"",bonus:0,earned:0,chars:[]};
   }
-  manage(actor,x,target){
+  snapshot(w){
+    return {role:w.role,bonus:w.bonus,earned:w.earned};
+  }
+  record(id,w,entry){
+    const seq=(w.seq||0)+1;
+    w.seq=seq;
+    this.db.put("history:"+id+":"+seq,{...entry,seq,at:Date.now(),after:this.snapshot(w)});
+    this.db.put("w:"+id,w);
+  }
+  manage(actor,x,target,operator){
+    return this.ctx.storage.transactionSync(()=>this.change(actor,x,target,operator));
+  }
+  change(actor,x,target,operator){
     if(this.db.get("ops:owner")!==actor)return {error:"denied"};
     const num=(v,min,max)=>Number.isSafeInteger(v)&&v>=min&&v<=max;
     if(x.action==="open")return {ok:true};
@@ -84,19 +96,41 @@ export class ArenaAccount extends DurableObject {
     }
     if(!target)return {error:"missing"};
     const w=this.wallet(target.id);
-    if(x.action==="tag"){
+    const before=this.snapshot(w),seq=w.seq||0;
+    const edit=x.action==="balance"||x.action==="role";
+    if(edit){
+      if(x.id!==target.id||x.version!==seq)return {error:"conflict"};
+      if(typeof x.reason!=="string"||!x.reason.trim()||x.reason.length>100)return {error:"invalid"};
+    }
+    if(x.action==="tag"||x.action==="role"){
       if(!["","ADM","GM","CM","YT"].includes(x.role)||!num(x.amount,0,999999999)||
-       (x.role==="CM"&&!x.amount))return {error:"invalid"};
-      w.role=x.role;w.bonus=x.role==="ADM"?999999999:["GM","CM"].includes(x.role)?x.amount:0;
-      this.db.put("w:"+target.id,w);
-      this.db.put("audit:"+crypto.randomUUID(),{actor,target:target.id,role:w.role,bonus:w.bonus,at:Date.now()});
-    }else if(x.action!=="lookup")return {error:"invalid"};
-    return {name:target.name,role:w.role,bonus:w.bonus,earned:w.earned};
+         (x.role==="CM"&&!x.amount))return {error:"invalid"};
+      w.role=x.role;
+      w.bonus=x.role==="ADM"?999999999:["GM","CM"].includes(x.role)?x.amount:0;
+    }else if(x.action==="balance"){
+      if(!num(x.amount,0,999999999)||!["add","subtract","set"].includes(x.mode))return {error:"invalid"};
+      const next=x.mode==="set"?x.amount:w.earned+(x.mode==="add"?x.amount:-x.amount);
+      if(!num(next,0,999999999)||next===w.earned)return {error:"invalid"};
+      w.earned=next;
+    }else if(!["lookup","player"].includes(x.action))return {error:"invalid"};
+    if(edit||x.action==="tag"){
+      this.record(target.id,w,{actor,operator,kind:x.action==="balance"?x.mode:"tag",before,
+        reason:edit?x.reason.trim():"Painel de gestão 1.1"});
+    }
+    const summary={name:target.name,...this.snapshot(w)};
+    if(x.action==="lookup"||x.action==="tag")return summary;
+    const version=w.seq||0;
+    let cursor=x.action==="player"&&x.cursor!==undefined?x.cursor:version;
+    if(!num(cursor,0,version))return {error:"invalid"};
+    const history=[];
+    while(cursor>0&&history.length<15)history.push(this.db.get("history:"+target.id+":"+cursor--));
+    return {...summary,id:target.id,created:target.created,access:target.access,version,history,cursor};
   }
   benefits(id,cmd){
     // All writes in this method share one SQLite-backed Durable Object turn.
     return this.ctx.storage.transactionSync(()=>{
       const w=this.wallet(id);
+      const before=this.snapshot(w);
       let status="SYNC";
       if(cmd.startsWith("R")){
         const code=cmd.slice(1), key="c:"+code, used="u:"+code+":"+id;
@@ -109,7 +143,8 @@ export class ArenaAccount extends DurableObject {
         else{
           w.earned+=c.amount;
           if(c.character>=0&&!w.chars.includes(c.character))w.chars.push(c.character);
-          c.left--;this.db.put(key,c);this.db.put(used,Date.now());this.db.put("w:"+id,w);
+          c.left--;this.db.put(key,c);this.db.put(used,Date.now());
+          this.record(id,w,{kind:"redeem",character:c.character,before});
           status="OK";
         }
       }else if(cmd.startsWith("T")){
@@ -125,13 +160,13 @@ export class ArenaAccount extends DurableObject {
         else{
           const use=Math.min(w.bonus,due);
           w.bonus-=use;w.earned-=due-use;
-          this.db.put("w:"+id,w);this.db.put(ref,due);
+          this.record(id,w,{kind:"purchase",item:key,before});this.db.put(ref,due);
           status="FORM:"+key+":"+due;
         }
       }else if(cmd==="S"){
         if(w.role!=="ADM"){
           if(w.bonus>0)w.bonus--;else if(w.earned>0)w.earned--;else status="EMPTY";
-          this.db.put("w:"+id,w);
+          if(status!=="EMPTY")this.record(id,w,{kind:"spend",before});
         }
         if(status!=="EMPTY")status="SPENT";
       }
@@ -169,6 +204,7 @@ export class ArenaAccount extends DurableObject {
       const expires=now+SESSION_MS;
       account.sessions=account.sessions.filter(s=>s.expires>now).slice(-3);
       account.sessions.push({hash:sha(key),expires});
+      account.access=[now,...(account.access||[])].slice(0,10);
       this.db.put("account",account);
       return {id:account.id,name:account.name,key,expires};
     }finally{derived.fill(0);}
@@ -194,7 +230,7 @@ async function route(request,env){
   if(path==="/health"){
     if(!["GET","HEAD"].includes(request.method))return fail("method",405,{Allow:"GET, HEAD"});
     const ready=!!(env.ACCOUNTS && env.AUTH_LIMIT && env.SIGNUP_LIMIT && env.WORLDS && env.PLAY_LIMIT);
-    const body={service:SERVICE,client:"58.11",revision:6,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
+    const body={service:SERVICE,client:"58.11",revision:7,records:1,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
     return request.method==="HEAD"?new Response(null,{status:ready?200:503,headers:OPTIONS}):json(body,ready?200:503);
   }
   const classic=path.startsWith("/v1/classic/");
@@ -241,12 +277,12 @@ async function route(request,env){
     const db=ledger(env);
     if(!await db.owner(profile.id,x.action==="open"&&profile.eligible===true))return fail("denied",403);
     let target=null;
-    if(x.action==="lookup"||x.action==="tag"){
+    if(["lookup","tag","player","balance","role"].includes(x.action)){
       if(typeof x.nick!=="string")return fail("invalid",400);
       target=await env.ACCOUNTS.get(env.ACCOUNTS.idFromName("v1:"+x.nick.normalize("NFKC").trim().toLowerCase())).target();
     }
-    const result=await db.manage(profile.id,x,target);
-    return json(result,result.error?400:200);
+    const result=await db.manage(profile.id,x,target,profile.name);
+    return json(result,result.error==="conflict"?409:result.error?400:200);
   }
   if(play){
     if(request.headers.get("Upgrade")?.toLowerCase()!=="websocket")return fail("use_websocket",426);
