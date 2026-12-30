@@ -70,7 +70,7 @@ export class ArenaAccount extends DurableObject {
     return this.db.get("w:"+id)||{role:"",bonus:0,earned:0,chars:[]};
   }
   snapshot(w){
-    return {role:w.role,bonus:w.bonus,earned:w.earned};
+    return {role:w.role,bonus:w.bonus,earned:w.earned,colors:[...(w.colors||[0,0,0])]};
   }
   record(id,w,entry){
     const seq=(w.seq||0)+1;
@@ -97,7 +97,8 @@ export class ArenaAccount extends DurableObject {
     if(!target)return {error:"missing"};
     const w=this.wallet(target.id);
     const before=this.snapshot(w),seq=w.seq||0;
-    const edit=x.action==="balance"||x.action==="role";
+    const money=x.action==="balance"||x.action==="diamonds";
+    const edit=money||x.action==="role";
     if(edit){
       if(x.id!==target.id||x.version!==seq)return {error:"conflict"};
       if(typeof x.reason!=="string"||!x.reason.trim()||x.reason.length>100)return {error:"invalid"};
@@ -107,14 +108,23 @@ export class ArenaAccount extends DurableObject {
          (x.role==="CM"&&!x.amount))return {error:"invalid"};
       w.role=x.role;
       w.bonus=x.role==="ADM"?999999999:["GM","CM"].includes(x.role)?x.amount:0;
-    }else if(x.action==="balance"){
-      if(!num(x.amount,0,999999999)||!["add","subtract","set"].includes(x.mode))return {error:"invalid"};
-      const next=x.mode==="set"?x.amount:w.earned+(x.mode==="add"?x.amount:-x.amount);
-      if(!num(next,0,999999999)||next===w.earned)return {error:"invalid"};
-      w.earned=next;
+     }else if(money){
+      const currency=x.action==="balance"?0:x.currency;
+      if(!num(currency,0,4)||!num(x.amount,0,999999999)||!["add","subtract","set"].includes(x.mode))return {error:"invalid"};
+      const funds=[w.earned,...before.colors];
+      let changed=false;
+      for(let i=0;i<4;i++){
+        if(currency!==4&&currency!==i)continue;
+        const next=x.mode==="set"?x.amount:funds[i]+(x.mode==="add"?x.amount:-x.amount);
+        if(!num(next,0,999999999))return {error:"invalid"};
+        if(next!==funds[i])changed=true;
+        funds[i]=next;
+      }
+      if(!changed)return {error:"invalid"};
+      w.earned=funds[0];w.colors=funds.slice(1);
     }else if(!["lookup","player"].includes(x.action))return {error:"invalid"};
     if(edit||x.action==="tag"){
-      this.record(target.id,w,{actor,operator,kind:x.action==="balance"?x.mode:"tag",before,
+      this.record(target.id,w,{actor,operator,kind:money?x.mode:"tag",before,
         reason:edit?x.reason.trim():"Painel de gestão 1.1"});
     }
     const summary={name:target.name,...this.snapshot(w)};
@@ -132,7 +142,21 @@ export class ArenaAccount extends DurableObject {
       const w=this.wallet(id);
       const before=this.snapshot(w);
       let status="SYNC";
-      if(cmd.startsWith("R")){
+      if(cmd.startsWith("X")){
+        // Monotonic debit counters per installation. Client input never grants funds.
+        if(!/^X[a-f0-9]{32}(,\d{1,15}){3}$/.test(cmd))return {error:"invalid"};
+        const [device,...parts]=cmd.slice(1).split(",");
+        const key="debit:"+id+":"+device;
+        const prior=this.db.get(key)||[0,0,0];
+        const counters=parts.map(Number);
+        const ack=prior.map((n,i)=>Math.max(n,counters[i]));
+        if(ack.some((n,i)=>n>prior[i])){
+          w.colors=before.colors.map((n,i)=>Math.max(0,n-(ack[i]-prior[i])));
+          this.db.put(key,ack);
+          if(w.colors.some((n,i)=>n!==before.colors[i]))this.record(id,w,{kind:"spend",before});
+        }
+        return {...w,status,extension:[...(w.colors||before.colors),...ack]};
+      }else if(cmd.startsWith("R")){
         const code=cmd.slice(1), key="c:"+code, used="u:"+code+":"+id;
         const c=/^[A-F0-9]{10}$/.test(code)?this.db.get(key):null;
         if(!c)status="INVALID";
@@ -230,7 +254,7 @@ async function route(request,env){
   if(path==="/health"){
     if(!["GET","HEAD"].includes(request.method))return fail("method",405,{Allow:"GET, HEAD"});
     const ready=!!(env.ACCOUNTS && env.AUTH_LIMIT && env.SIGNUP_LIMIT && env.WORLDS && env.PLAY_LIMIT);
-    const body={service:SERVICE,client:"58.11",revision:7,records:1,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
+    const body={service:SERVICE,client:"58.11",revision:8,diamonds:4,records:1,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
     return request.method==="HEAD"?new Response(null,{status:ready?200:503,headers:OPTIONS}):json(body,ready?200:503);
   }
   const classic=path.startsWith("/v1/classic/");
@@ -277,7 +301,7 @@ async function route(request,env){
     const db=ledger(env);
     if(!await db.owner(profile.id,x.action==="open"&&profile.eligible===true))return fail("denied",403);
     let target=null;
-    if(["lookup","tag","player","balance","role"].includes(x.action)){
+    if(["lookup","tag","player","balance","diamonds","role"].includes(x.action)){
       if(typeof x.nick!=="string")return fail("invalid",400);
       target=await env.ACCOUNTS.get(env.ACCOUNTS.idFromName("v1:"+x.nick.normalize("NFKC").trim().toLowerCase())).target();
     }
@@ -311,7 +335,7 @@ export class ClassicArena extends ClassicBase{
   constructor(ctx,env){super(ctx,env);this.bindings=env;}
   input(p,s){
     if(typeof s!=="string"||!s.startsWith("B"))return super.input(p,s);
-    if(this.peers.get(p.id)!==p||p.expiry<=Date.now()||s.length>32)return;
+    if(this.peers.get(p.id)!==p||p.expiry<=Date.now()||s.length>(s.startsWith("BX")?82:32))return;
     const now=Date.now();
     if(!p.btime||now-p.btime>=60000){p.btime=now;p.bcount=0;}
     if(++p.bcount>60)return;
@@ -324,7 +348,8 @@ export class ClassicArena extends ClassicBase{
       if(this.peers.get(p.id)!==p)return;
       p.originalName=p.originalName||p.name;
       p.name=w.role?"<color=#"+colors[w.role]+">["+w.role+"]</color> "+p.originalName:p.originalName;
-      p.ws.send(["B"+w.status,w.role,w.bonus,w.earned,w.chars.join(",")].join("|"));
+      if(w.error){p.ws.send("ZERROR");return;}
+      p.ws.send(["B"+w.status,w.role,w.bonus,w.earned,w.chars.join(","),...(w.extension||[])].join("|"));
     }).catch(()=>{try{p.ws.send("ZERROR")}catch{}});
   }
 }
