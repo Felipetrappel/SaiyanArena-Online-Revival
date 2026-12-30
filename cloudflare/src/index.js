@@ -70,19 +70,6 @@ export class ArenaAccount extends DurableObject {
     const key="nick:"+name.toLowerCase();
     if(!this.db.get(key))this.db.put(key,name);
   }
-  async backfill(seed){
-    let count=0;
-    if(!seed)return false;
-    const stamp=sha(seed);
-    if(this.db.get("directory:import")===stamp)return this.db.get("directory:count");
-    const ns=this.env.ACCOUNTS;
-    for(const raw of new Set(seed.trim().split(/[\s,]+/))){
-      const row=await ns.get(ns.idFromString(raw)).target();
-      if(row && ns.idFromName("v1:"+row.name.toLowerCase()).toString()===raw){this.remember(row.name);count++;}
-    }
-    this.db.put("directory:count",count);this.db.put("directory:import",stamp);
-    return count;
-  }
   wallet(id){
     return this.db.get("w:"+id)||{role:"",bonus:0,earned:0,chars:[]};
   }
@@ -277,14 +264,8 @@ async function route(request,env){
   if(path==="/health"){
     if(!["GET","HEAD"].includes(request.method))return fail("method",405,{Allow:"GET, HEAD"});
     const ready=!!(env.ACCOUNTS && env.AUTH_LIMIT && env.SIGNUP_LIMIT && env.WORLDS && env.PLAY_LIMIT);
-    const body={service:SERVICE,client:"58.11",revision:10,directory:1,diamonds:4,records:1,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
+    const body={service:SERVICE,client:"58.11",revision:11,directory:1,diamonds:4,records:1,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
     return request.method==="HEAD"?new Response(null,{status:ready?200:503,headers:OPTIONS}):json(body,ready?200:503);
-  }
-  // One fixed batch. Only accept the exact pre-approved set of opaque storage IDs.
-  if(path==="/directory-bootstrap"&&request.method==="POST"&&Number(request.headers.get("content-length"))===389){
-    const batch=await request.text();
-    if(sha(batch)!=="fde8750ca78d503923817ffa0edbdcb561e294d96b63242597870c0f0641fdf5")return fail("not_found",404);
-    return json({imported:await ledger(env).backfill(batch)});
   }
   const classic=path.startsWith("/v1/classic/");
   const play=/^\/v1\/(?:classic|play)\/([123])$/.exec(path);
