@@ -66,6 +66,23 @@ export class ArenaAccount extends DurableObject {
     this.db.put("ops:owner",id);
     return true;
   }
+  remember(name){
+    const key="nick:"+name.toLowerCase();
+    if(!this.db.get(key))this.db.put(key,name);
+  }
+  async backfill(){
+    const seed=this.env.DIRECTORY_SEED;
+    if(!seed)return false;
+    const stamp=sha(seed);
+    if(this.db.get("directory:import")===stamp)return true;
+    const ns=this.env.ACCOUNTS;
+    for(const raw of new Set(seed.trim().split(/[\s,]+/))){
+      const row=await ns.get(ns.idFromString(raw)).target();
+      if(row && ns.idFromName("v1:"+row.name.toLowerCase()).toString()===raw)this.remember(row.name);
+    }
+    this.db.put("directory:import",stamp);
+    return true;
+  }
   wallet(id){
     return this.db.get("w:"+id)||{role:"",bonus:0,earned:0,chars:[]};
   }
@@ -84,6 +101,12 @@ export class ArenaAccount extends DurableObject {
   change(actor,x,target,operator){
     if(this.db.get("ops:owner")!==actor)return {error:"denied"};
     const num=(v,min,max)=>Number.isSafeInteger(v)&&v>=min&&v<=max;
+    if(x.action==="players"){
+      const cursor=x.cursor??"";
+      if(typeof cursor!=="string"||cursor.length>40||(cursor&&!cursor.startsWith("nick:")))return {error:"invalid"};
+      const rows=[...this.db.list({prefix:"nick:",limit:101,...(cursor?{startAfter:cursor}:{})})];
+      return {names:rows.slice(0,100).map(r=>r[1]),next:rows.length>100?rows[99][0]:""};
+    }
     if(x.action==="open")return {ok:true};
     if(x.action==="issue"){
       if(!num(x.amount,0,999999999)||!num(x.character,-1,46)||(!x.amount&&x.character===-1)||
@@ -254,7 +277,8 @@ async function route(request,env){
   if(path==="/health"){
     if(!["GET","HEAD"].includes(request.method))return fail("method",405,{Allow:"GET, HEAD"});
     const ready=!!(env.ACCOUNTS && env.AUTH_LIMIT && env.SIGNUP_LIMIT && env.WORLDS && env.PLAY_LIMIT);
-    const body={service:SERVICE,client:"58.11",revision:8,diamonds:4,records:1,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
+    const body={service:SERVICE,client:"58.11",revision:9,directory:1,diamonds:4,records:1,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
+    if(env.DIRECTORY_SEED&&url.search==="?panel=1.1")body.imported=await ledger(env).backfill().catch(()=>false);
     return request.method==="HEAD"?new Response(null,{status:ready?200:503,headers:OPTIONS}):json(body,ready?200:503);
   }
   const classic=path.startsWith("/v1/classic/");
@@ -285,6 +309,7 @@ async function route(request,env){
       return fail("temporarily_unavailable",503,{"Retry-After":"30","X-Arena-Stage":result.error});
     if(result.error)return denied();
     const {id,name,key,expires}=result;
+    await ledger(env).remember(name).catch(()=>{});
     return json({id,name,token:slot.toString()+"."+key,expires},register?201:200);
   }
   const auth=/^Bearer ([a-f0-9]{64})\.([a-f0-9]{64})$/.exec(request.headers.get("authorization")||"");
@@ -293,6 +318,7 @@ async function route(request,env){
   try{slot=env.ACCOUNTS.idFromString(auth[1]);}catch{return denied();}
   const profile=await env.ACCOUNTS.get(slot).session(auth[2],logout,ops);
   if(!profile)return denied();
+  if(me||play)await ledger(env).remember(profile.name).catch(()=>{});
   if(ops){
     if(!/^application\/json/i.test(request.headers.get("content-type")||"")||
        !(Number(request.headers.get("content-length"))>0&&Number(request.headers.get("content-length"))<=2048))return fail("invalid",400);
@@ -300,11 +326,13 @@ async function route(request,env){
     if(!x||typeof x.action!=="string")return fail("invalid",400);
     const db=ledger(env);
     if(!await db.owner(profile.id,x.action==="open"&&profile.eligible===true))return fail("denied",403);
+    if(x.action==="players"&&!x.cursor)await db.backfill();
     let target=null;
     if(["lookup","tag","player","balance","diamonds","role"].includes(x.action)){
       if(typeof x.nick!=="string")return fail("invalid",400);
       target=await env.ACCOUNTS.get(env.ACCOUNTS.idFromName("v1:"+x.nick.normalize("NFKC").trim().toLowerCase())).target();
     }
+    if(target)await db.remember(target.name);
     const result=await db.manage(profile.id,x,target,profile.name);
     return json(result,result.error==="conflict"?409:result.error?400:200);
   }
