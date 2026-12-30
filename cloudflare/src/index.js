@@ -6,6 +6,7 @@ import { scryptSync, pbkdf2Sync, randomBytes, timingSafeEqual, createHash } from
 import { Buffer } from "node:buffer";
 
 const SERVICE = "saiyan-arena-online-revival";
+const formPrices=new Map(Object.entries({"9.2.1": 200, "9.3.1": 200, "14.0.3": 25, "18.0.3": 25, "19.3.1": 280, "32.1.1": 450, "46.0.4": 200, "46.0.5": 200, "0.0.5b": 200, "0.0.6b": 200, "1.0.1b": 130, "1.0.2b": 160, "1.0.3b": 190, "1.0.4b": 210, "1.1.1b": 200, "7.1.1b": 220, "9.1.1b": 200, "9.2.1b": 300, "9.3.1b": 300, "9.4.1b": 300, "19.0.3b": 230, "21.0.2b": 50, "21.0.3b": 200, "32.1.1b": 270}));
 const SESSION_MS = 12 * 60 * 60 * 1000;
 // Derive inside the Durable Object, with bounded memory per call.
 const KDF = "scrypt-v1";
@@ -110,6 +111,22 @@ export class ArenaAccount extends DurableObject {
           c.left--;this.db.put(key,c);this.db.put(used,Date.now());this.db.put("w:"+id,w);
           status="OK";
         }
+      }else if(cmd.startsWith("T")){
+        // One durable receipt per account and form. A retry after a lost reply
+        // must never deduct the same purchase again.
+        const [key,amount]=cmd.slice(1).split(":");
+        const price=formPrices.get(key),due=Number(amount);
+        const ref="form:"+id+":"+key;
+        const paid=price?this.db.get(ref):undefined;
+        if(!price||!Number.isInteger(due)||due<1||due>price)status="INVALID";
+        else if(paid)status="FORM:"+key+":"+paid;
+        else if(w.role==="ADM"||w.bonus+w.earned<due)status="EMPTY";
+        else{
+          const use=Math.min(w.bonus,due);
+          w.bonus-=use;w.earned-=due-use;
+          this.db.put("w:"+id,w);this.db.put(ref,due);
+          status="FORM:"+key+":"+due;
+        }
       }else if(cmd==="S"){
         if(w.role!=="ADM"){
           if(w.bonus>0)w.bonus--;else if(w.earned>0)w.earned--;else status="EMPTY";
@@ -176,7 +193,7 @@ async function route(request,env){
   if(path==="/health"){
     if(!["GET","HEAD"].includes(request.method))return fail("method",405,{Allow:"GET, HEAD"});
     const ready=!!(env.ACCOUNTS && env.AUTH_LIMIT && env.SIGNUP_LIMIT && env.WORLDS && env.PLAY_LIMIT);
-    const body={service:SERVICE,client:"58.11",revision:4,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
+    const body={service:SERVICE,client:"58.11",revision:5,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
     return request.method==="HEAD"?new Response(null,{status:ready?200:503,headers:OPTIONS}):json(body,ready?200:503);
   }
   const classic=path.startsWith("/v1/classic/");
