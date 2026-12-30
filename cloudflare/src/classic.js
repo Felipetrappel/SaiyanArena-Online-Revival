@@ -106,6 +106,8 @@ export class ClassicArena extends DurableObject{
     if(op==="A"||op==="W"&&p.ready){
       if(op==="A"&&!p.ready){
         p.ready=true;send(p,"A"+r.members.size+"|"+r.args[3]);
+        // Announce once per room admission, never on roster refresh or respawn.
+        for(const peer of r.members)if(peer.ready)send(peer,"N"+p.name);
       }else if(now-(p.snapshotAt||0)<1500)return;
       p.snapshotAt=now;
       for(const u of r.members)if(u.avatar&&u!==p){
@@ -115,6 +117,16 @@ export class ClassicArena extends DurableObject{
       return
     }
     if(!p.ready)return;
+    if(op==="T"){
+      // Use the authenticated name and server-issued tag, never a client nickname.
+      const body=arg.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g," ")
+        .replaceAll("<","‹").replaceAll(">","›").trim();
+      if(!body||body.length>160||p.expiry<=now)return;
+      if(!p.chatAt||now-p.chatAt>=3000){p.chatAt=now;p.chatCount=0}
+      if(++p.chatCount>5)return;
+      for(const peer of r.members)if(peer.ready)send(peer,"T"+p.name+"|"+body);
+      return
+    }
     if(op==="P"&&!p.avatar&&now>=p.respawn){
       const a=JSON.parse(arg),raw=JSON.parse(a[0]);
       if(!raw||typeof raw!=="object"||Array.isArray(raw))return send(p,"EProfile");
