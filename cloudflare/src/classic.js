@@ -4,6 +4,11 @@ const safe=(s,n)=>typeof s==="string" && s.length<=n && !/[<>|\x00-\x1f]/.test(s
 const int=(n,max)=>Number.isInteger(n)&&n>=0&&n<=max;
 function send(p,s){try{p.ws.send(s)}catch{}}
 function broadcast(r,s,except){for(const p of r.members)if(p!==except)send(p,s)}
+function scores(r){return "S"+r.score[0]+"|"+r.score[1]}
+function avatar(p,u){
+  if(u.team)send(p,"I"+u.n+"|T"+u.team);
+  send(p,u.avatar);
+}
 function props(r){
   const [roomName,,roomMap,roomMaxPlayers,roomGameMode,roomMatch,roomCharacterType,roomCanFly,roomGadgets,roomOozaru,,,roomGameType]=r.args;
   const room={roomName,roomPassword:"",roomMap,roomMaxPlayers,roomGameMode,roomMatch,roomCharacterType,roomCanFly,roomGadgets,roomOozaru,roomGameType,groupID:r.id,roomCurrentPlayers:r.members.size,roomApostaValue:0,roomDiamondType:0};
@@ -95,11 +100,17 @@ export class ClassicArena extends DurableObject{
         if(!Array.isArray(a)||a.length!==13||!safe(a[0],32)||!a[0].trim()||a[1]||
             !int(a[2],63)||!int(a[3],32)||a[3]<1||![4,5,6,12].every(i=>safe(a[i],32))||
             ![7,8,9].every(i=>typeof a[i]==="boolean")||a[10]>0||this.rooms.size>=28)return send(p,"EOpen");
-        r={id:++this.next,args:a,members:new Set()};
+        r={id:++this.next,args:a,members:new Set(),score:a[5]==="TM"?[0,0]:null};
         this.rooms.set(r.id,r)
       }else if(op==="J")r=this.rooms.get(Number(arg));
       else return;
       if(!r||r.members.size>=r.args[3])return send(p,"EFull");
+      p.team=0;p.spawned=false;
+      if(r.score){
+        let balance=0;
+        for(const u of r.members)balance+=u.team===1?1:-1;
+        p.team=balance<=0?1:2;
+      }
       p.watchUntil=0;p.previous=null;r.members.add(p);p.r=r;this.changed();p.ready=false;p.respawn=0;
       return send(p,"R"+r.id+"|"+r.members.size+"|"+r.args[3])
     }
@@ -110,8 +121,9 @@ export class ClassicArena extends DurableObject{
         for(const peer of r.members)if(peer.ready)send(peer,"N"+p.name);
       }else if(now-(p.snapshotAt||0)<1500)return;
       p.snapshotAt=now;
+      if(r.score)send(p,scores(r));
       for(const u of r.members)if(u.avatar&&u!==p){
-        send(p,u.avatar);
+        avatar(p,u);
         if(u.motion)send(p,u.motion);
       }
       return
@@ -143,8 +155,9 @@ export class ClassicArena extends DurableObject{
         clean.AT[k]=Number.isFinite(v)&&v>=0&&v<=1000?v:0;
       }
       p.motion=null;
+      p.spawned=true;
       p.avatar="P"+p.n+"|"+p.name+"|"+(int(a[2],255)?a[2]:0)+"|"+(int(a[3],255)?a[3]:0)+"|"+JSON.stringify(clean);
-      for(const other of r.members)if(other.ready)send(other,p.avatar);
+      for(const other of r.members)if(other.ready)avatar(other,p);
     }
     if(!p.avatar)return;
     if(op==="M"&&arg.length<300){
@@ -155,7 +168,17 @@ export class ClassicArena extends DurableObject{
       }
     }else if(op==="F"&&(!p.shot || now-p.shot>75)){p.shot=now;broadcast(r,"F"+p.n,p)}
     else if(op==="D"){
-      p.avatar=null;p.motion=null;p.respawn=now+1000;broadcast(r,"D"+p.n)
+      // A death retires this spawn once. Disconnects and resets never score.
+      p.avatar=null;p.motion=null;p.respawn=now+1000;
+      const killer=/^[1-9]\d{0,9}$/.test(arg)?[...r.members].find(u=>u.n===Number(arg)):null;
+      if(killer&&killer!==p&&killer.ready&&killer.spawned&&(!r.score||killer.team!==p.team)){
+        if(r.score)r.score[killer.team-1]++;
+        for(const u of r.members)if(u.ready){
+          if(r.score)send(u,scores(r));
+          send(u,"V"+(killer.originalName||killer.name)+"|"+(p.originalName||p.name));
+        }
+      }
+      broadcast(r,"D"+p.n)
     }
   }
 }
