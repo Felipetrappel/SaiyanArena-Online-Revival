@@ -146,6 +146,21 @@ export class ArenaAccount extends DurableObject {
     while(cursor>0&&history.length<15)history.push(this.db.get("history:"+target.id+":"+cursor--));
     return {...summary,id:target.id,created:target.created,access:target.access,version,history,cursor};
   }
+  grantDefeat(id,victim,event){
+    return this.ctx.storage.transactionSync(()=>{
+      if(id===victim)return 0;
+      const w=this.wallet(id),before=this.snapshot(w);
+      const receipts=w.defeats||[];
+      if(receipts.includes(event))return 0;
+      const amount=10;
+      const add=n=>Math.min(999999999,n+amount);
+      w.earned=add(w.earned);w.colors=before.colors.map(add);
+      if(w.earned===before.earned&&w.colors.every((x,i)=>x===before.colors[i]))return 0;
+      w.defeats=[event,...receipts.slice(0,31)];
+      this.record(id,w,{kind:"add",before,reason:"Eliminação em partida",victim,event});
+      return amount;
+    });
+  }
   benefits(id,cmd){
     // All writes in this method share one SQLite-backed Durable Object turn.
     return this.ctx.storage.transactionSync(()=>{
@@ -264,7 +279,7 @@ async function route(request,env){
   if(path==="/health"){
     if(!["GET","HEAD"].includes(request.method))return fail("method",405,{Allow:"GET, HEAD"});
     const ready=!!(env.ACCOUNTS && env.AUTH_LIMIT && env.SIGNUP_LIMIT && env.WORLDS && env.PLAY_LIMIT);
-    const body={service:SERVICE,client:"58.11",revision:12,teams:1,killFeed:1,directory:1,diamonds:4,records:1,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
+    const body={service:SERVICE,client:"58.11",revision:13,killDimas:10,teams:1,killFeed:1,directory:1,diamonds:4,records:1,panel:"1.1",status:ready?"ok":"unavailable",accounts:ready?"v1":"off",multiplayer:ready?"ws-v1":"off",channels:[1,2,3]};
     return request.method==="HEAD"?new Response(null,{status:ready?200:503,headers:OPTIONS}):json(body,ready?200:503);
   }
   const classic=path.startsWith("/v1/classic/");
@@ -346,6 +361,19 @@ const ledger=env=>env.ACCOUNTS.get(env.ACCOUNTS.idFromName("rewards-v1"));
 const colors={ADM:"FF8A16",GM:"FFDF14",CM:"32DD60",YT:"FF3434"};
 export class ClassicArena extends ClassicBase{
   constructor(ctx,env){super(ctx,env);this.bindings=env;}
+  creditDefeat(killer,victim){
+    const event=crypto.randomUUID(),room=killer.r;
+    const award=async()=>{
+      for(let attempt=0;attempt<2;attempt++){
+        try{
+          const amount=await ledger(this.bindings).grantDefeat(killer.id,victim.id,event);
+          if(amount&&this.peers.get(killer.id)===killer&&killer.r===room)killer.ws.send("Y"+amount);
+          return;
+        }catch{if(attempt)console.error("Reward commit failed",event);}
+      }
+    };
+    this.ctx.waitUntil(award());
+  }
   input(p,s){
     if(typeof s!=="string"||!s.startsWith("B"))return super.input(p,s);
     if(this.peers.get(p.id)!==p||p.expiry<=Date.now()||s.length>(s.startsWith("BX")?82:32))return;
