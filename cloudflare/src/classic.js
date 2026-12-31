@@ -105,7 +105,7 @@ export class ClassicArena extends DurableObject{
       }else if(op==="J")r=this.rooms.get(Number(arg));
       else return;
       if(!r||r.members.size>=r.args[3])return send(p,"EFull");
-      p.team=0;p.spawned=false;
+      p.team=0;p.spawned=false;p.lastAttack=0;p.shot=0;
       if(r.score){
         let balance=0;
         for(const u of r.members)balance+=u.team===1?1:-1;
@@ -163,16 +163,22 @@ export class ClassicArena extends DurableObject{
     if(op==="M"&&arg.length<300){
       const a=arg.split("|");
       if(a.length===8&&a.slice(0,7).every(x=>Number.isFinite(+x)&&Math.abs(+x)<100000)&&safe(a[7],128)){
-        p.motion="M"+p.n+"|"+arg;
+        const packet="M"+p.n+"|"+arg;
+        if(a[7].startsWith("CO"))p.lastAttack=now;
+        if(packet===p.motion&&now-p.motionAt<550&&!a[7].startsWith("CO"))return;
+        p.motion=packet;p.motionAt=now;
         for(const u of r.members)if(u!==p&&u.ready)send(u,p.motion);
       }
-    }else if(op==="F"&&(!p.shot || now-p.shot>75)){p.shot=now;broadcast(r,"F"+p.n,p)}
+    }else if(op==="F"&&(!p.shot || now-p.shot>75)){p.lastAttack=p.shot=now;broadcast(r,"F"+p.n,p)}
     else if(op==="D"){
       // A death retires this spawn once. Disconnects and resets never score.
       p.avatar=null;p.motion=null;p.respawn=now+1000;
       const killer=/^[1-9]\d{0,9}$/.test(arg)?[...r.members].find(u=>u.n===Number(arg)):null;
       if(killer&&killer!==p&&killer.ready&&killer.spawned&&(!r.score||killer.team!==p.team)){
         if(r.score)r.score[killer.team-1]++;
+        if(killer.expiry>now&&p.expiry>now&&killer.lastAttack&&now-killer.lastAttack<=12000)
+          this.creditDefeat?.(killer,p);
+
         for(const u of r.members)if(u.ready){
           if(r.score)send(u,scores(r));
           send(u,"V"+(killer.originalName||killer.name)+"|"+(p.originalName||p.name));
