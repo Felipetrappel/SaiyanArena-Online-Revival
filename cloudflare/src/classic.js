@@ -2,7 +2,7 @@
 import {DurableObject} from "cloudflare:workers";
 const safe=(s,n)=>typeof s==="string" && s.length<=n && !/[<>|\x00-\x1f]/.test(s);
 const int=(n,max)=>Number.isInteger(n)&&n>=0&&n<=max;
-function send(p,s){try{p.ws.send(s)}catch{}}
+function send(p,s){try{if(!p.until)p.ws.send(s)}catch{}}
 function broadcast(r,s,except){for(const p of r.members)if(p!==except)send(p,s)}
 function scores(r){return "S"+r.score[0]+"|"+r.score[1]}
 function avatar(p,u){
@@ -27,7 +27,36 @@ export class ClassicArena extends DurableObject{
     const id=req.headers.get('X-Player'),name=decodeURIComponent(req.headers.get('X-Display')||''),expiry=Number(req.headers.get('X-Expires'));
     if(!id||!name||!(expiry>Date.now()))return new Response(null,{status:401});
     const old=this.peers.get(id);
-    if(old?.r && old.ws.readyState===1 && old.expiry>Date.now() && Date.now()-old.last<18000)
+    // A second socket may resume only the same authenticated game session.
+    if(old?.r && old.resume && old.expiry>Date.now() && (!old.until||old.until>Date.now())){
+      if(old.expiry!==expiry || old.probing)return new Response(null,{status:409});
+      const [client,ws]=Object.values(new WebSocketPair());
+      ws.accept();
+      old.probing=ws;
+      const reject=()=>{
+        if(old.probing!==ws)return;
+        old.probing=null;clearTimeout(timer);
+        try{ws.close(1008,"resume required")}catch{}
+      };
+      const timer=setTimeout(reject,6000);
+      ws.addEventListener("error",reject);ws.addEventListener("close",reject);
+      ws.addEventListener("message",e=>{
+        if(old.probing!==ws)return;
+        if(this.peers.get(id)!==old||!old.r||!old.ready||old.expiry<=Date.now()||
+           (old.until&&old.until<=Date.now())||e.data!==old.resume)return reject();
+        clearTimeout(timer);old.probing=null;
+        const former=old.ws;
+        old.ws=ws;old.until=0;old.last=Date.now();old.snapshotAt=0;
+        this.listen(old,ws);
+        try{former.close(1000,"replaced")}catch{}
+        const alive=[...old.r.members].filter(u=>u.avatar).map(u=>u.n);
+        send(old,"X"+old.n+"|"+old.r.id+"|"+alive.join(","));
+        if(old.avatar)avatar(old,old);
+        this.input(old,"W");
+      });
+      return new Response(null,{status:101,webSocket:client});
+    }
+    if(old?.r && !old.until && old.ws.readyState===1 && old.expiry>Date.now() && Date.now()-old.last<18000)
       return new Response(null,{status:409});
     if(old)this.drop(old);
     if(this.peers.size>=128)return new Response(null,{status:503});
@@ -35,14 +64,30 @@ export class ClassicArena extends DurableObject{
     ws.accept();
     const p={id,name,expiry,ws,n:++this.next,last:Date.now(),window:0,ops:0};
     this.peers.set(id,p);
-    ws.addEventListener('close',()=>this.drop(p));ws.addEventListener('error',()=>this.drop(p));
-    ws.addEventListener('message',e=>{try{this.input(p,e.data)}catch{send(p,"EInvalid")}});
+    this.listen(p,ws);
     if(!this.timer)this.timer=setInterval(()=>{
       const now=Date.now();
-      for(const u of this.peers.values())if(u.expiry<=now||now-u.last>32000)this.drop(u)
+      for(const u of this.peers.values()){
+        if(u.expiry<=now || (u.until && now>=u.until))this.drop(u);
+        else if(!u.until && now-u.last>45000)this.detach(u,u.ws);
+      }
     },5000);
     send(p,"H"+p.n+"|"+name);
     return new Response(null,{status:101,webSocket:client})
+  }
+  listen(p,ws){
+    const lost=()=>this.detach(p,ws);
+    ws.addEventListener("close",lost);ws.addEventListener("error",lost);
+    ws.addEventListener("message",e=>{
+      if(p.ws!==ws||p.until||this.peers.get(p.id)!==p)return;
+      try{this.input(p,e.data)}catch{send(p,"EInvalid")}
+    });
+  }
+  detach(p,ws){
+    if(this.peers.get(p.id)!==p||p.ws!==ws||p.until)return;
+    if(!p.resume||!p.ready||!p.r||p.expiry<=Date.now())return this.drop(p);
+    p.until=Math.min(Date.now()+55000,p.expiry);
+    try{ws.close(1001,"reconnect")}catch{}
   }
   drop(p){
     if(this.peers.get(p.id)!==p)return;
@@ -82,6 +127,9 @@ export class ClassicArena extends DurableObject{
     if(p.ops>50&&(s[0]==="M"||s[0]==="F"))return;
     p.last=now;
     let op=s[0],arg=s.slice(1),r=p.r;
+    if(op==="X"&&!r&&!p.resume&&/^X[0-9a-f]{32}$/.test(s)){
+      p.resume=s;return send(p,"X");
+    }
     if(op==="K")return send(p,"K");
     if(op==="Q")return this.leave(p);
     if(!r){
