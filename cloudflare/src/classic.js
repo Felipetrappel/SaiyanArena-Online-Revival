@@ -2,6 +2,7 @@
 import {DurableObject} from "cloudflare:workers";
 const safe=(s,n)=>typeof s==="string" && s.length<=n && !/[<>|\x00-\x1f]/.test(s);
 const int=(n,max)=>Number.isInteger(n)&&n>=0&&n<=max;
+const GRACE=90000;
 function send(p,s){try{if(!p.until)p.ws.send(s)}catch{}}
 function broadcast(r,s,except){for(const p of r.members)if(p!==except)send(p,s)}
 function scores(r){return "S"+r.score[0]+"|"+r.score[1]}
@@ -21,14 +22,56 @@ function props(r){
     V:room.roomApostaValue,DT:room.roomDiamondType};
 }
 export class ClassicArena extends DurableObject{
-  constructor(ctx,env){super(ctx,env);this.peers=new Map();this.rooms=new Map();this.next=0}
+  constructor(ctx,env){super(ctx,env);this.peers=new Map();this.rooms=new Map();this.next=0;
+    this.db=ctx.storage?.kv;
+    if(!this.db)return;
+    const now=Date.now();
+    for(const [key,row] of this.db.list({prefix:"resume:"})){
+      const {id,args,score,members,saved}=row;
+      const r={id,args,score,members:new Set(),saved};
+      for(const member of members){
+        const until=Math.min(member.expiry,member.until||Math.min(now+GRACE,saved+GRACE+30000));
+        if(until<=now||this.peers.has(member.id))continue;
+        const p={...member,r,until,ws:null,last:saved,window:0,ops:0};
+        this.peers.set(p.id,p);r.members.add(p);
+        this.next=Math.max(this.next,p.n,id);
+      }
+      if(r.members.size)this.rooms.set(id,r);else this.db.delete(key);
+    }
+    if(this.peers.size)this.watch();
+  }
+  save(r){
+    if(!this.db)return;
+    // Persist only resumable seats. Never serialize sockets, promises or account tokens.
+    const members=[];
+    for(const p of r.members)if(p.resume&&p.ready){
+      const {id,n,name,originalName,expiry,resume,until,team,ready,spawned,avatar,motion,respawn}=p;
+      members.push({id,n,name,originalName,expiry,resume,until,team,ready,spawned,avatar,motion,respawn});
+    }
+    const key="resume:"+r.id;
+    r.saved=Date.now();
+    if(!members.length){this.db.delete(key);return}
+    this.db.put(key,{id:r.id,args:r.args,score:r.score,saved:r.saved,members});
+  }
+  watch(){
+    if(this.timer)return;
+    this.timer=setInterval(()=>{
+      const now=Date.now();
+      for(const u of this.peers.values()){
+        if(u.expiry<=now || (u.until && now>=u.until))this.drop(u);
+        else if(!u.until && now-u.last>60000)this.detach(u,u.ws);
+        else if(!u.until && u.ready && now-u.last<15000)send(u,"K");
+      }
+      for(const r of this.rooms.values())if(now-(r.saved||0)>=30000)this.save(r);
+    },5000);
+  }
   status(){return {players:this.peers.size,rooms:this.rooms.size}}
   async fetch(req){
     const id=req.headers.get('X-Player'),name=decodeURIComponent(req.headers.get('X-Display')||''),expiry=Number(req.headers.get('X-Expires'));
     if(!id||!name||!(expiry>Date.now()))return new Response(null,{status:401});
     const old=this.peers.get(id);
     // A second socket may resume only the same authenticated game session.
-    if(old?.r && old.resume && old.expiry>Date.now() && (!old.until||old.until>Date.now())){
+    if(old?.r && old.ready && old.resume && old.expiry>Date.now() && (!old.until||old.until>Date.now())){
       if(old.expiry!==expiry || old.probing)return new Response(null,{status:409});
       const [client,ws]=Object.values(new WebSocketPair());
       ws.accept();
@@ -46,9 +89,10 @@ export class ClassicArena extends DurableObject{
            (old.until&&old.until<=Date.now())||e.data!==old.resume)return reject();
         clearTimeout(timer);old.probing=null;
         const former=old.ws;
-        old.ws=ws;old.until=0;old.last=Date.now();old.snapshotAt=0;
+        old.ws=ws;old.until=0;old.last=Date.now();old.snapshotAt=0;old.window=0;old.ops=0;
+        this.save(old.r);
         this.listen(old,ws);
-        try{former.close(1000,"replaced")}catch{}
+        try{former?.close(1000,"replaced")}catch{}
         const alive=[...old.r.members].filter(u=>u.avatar).map(u=>u.n);
         send(old,"X"+old.n+"|"+old.r.id+"|"+alive.join(","));
         if(old.avatar)avatar(old,old);
@@ -56,7 +100,7 @@ export class ClassicArena extends DurableObject{
       });
       return new Response(null,{status:101,webSocket:client});
     }
-    if(old?.r && !old.until && old.ws.readyState===1 && old.expiry>Date.now() && Date.now()-old.last<18000)
+    if(old?.r && !old.until && old.ws.readyState===1 && old.expiry>Date.now())
       return new Response(null,{status:409});
     if(old)this.drop(old);
     if(this.peers.size>=128)return new Response(null,{status:503});
@@ -65,13 +109,7 @@ export class ClassicArena extends DurableObject{
     const p={id,name,expiry,ws,n:++this.next,last:Date.now(),window:0,ops:0};
     this.peers.set(id,p);
     this.listen(p,ws);
-    if(!this.timer)this.timer=setInterval(()=>{
-      const now=Date.now();
-      for(const u of this.peers.values()){
-        if(u.expiry<=now || (u.until && now>=u.until))this.drop(u);
-        else if(!u.until && now-u.last>45000)this.detach(u,u.ws);
-      }
-    },5000);
+    this.watch();
     send(p,"H"+p.n+"|"+name);
     return new Response(null,{status:101,webSocket:client})
   }
@@ -86,13 +124,14 @@ export class ClassicArena extends DurableObject{
   detach(p,ws){
     if(this.peers.get(p.id)!==p||p.ws!==ws||p.until)return;
     if(!p.resume||!p.ready||!p.r||p.expiry<=Date.now())return this.drop(p);
-    p.until=Math.min(Date.now()+55000,p.expiry);
+    p.until=Math.min(Date.now()+GRACE,p.expiry);
+    this.save(p.r);
     try{ws.close(1001,"reconnect")}catch{}
   }
   drop(p){
     if(this.peers.get(p.id)!==p)return;
     this.peers.delete(p.id);this.leave(p);
-    try{p.ws.close(1000,"bye")}catch{}
+    try{p.ws?.close(1000,"bye")}catch{}
     if(!this.peers.size){clearInterval(this.timer);this.timer=null}
   }
   publicList(){
@@ -115,13 +154,13 @@ export class ClassicArena extends DurableObject{
     r.members.delete(p);p.r=null;p.avatar=null;p.motion=null;p.ready=false;
     if(!r.members.size)this.rooms.delete(r.id);
     else broadcast(r,"D"+p.n);
-    this.changed();send(p,"Q")
+    this.save(r);this.changed();send(p,"Q")
   }
   input(p,s){
     if(this.peers.get(p.id)!==p)return;
     const now=Date.now();
     if(now-p.window>=1000){p.window=now;p.ops=0}
-    if(typeof s!=="string"||s.length>3072||/[\r\n]/.test(s))return this.drop(p);
+    if(typeof s!=="string"||s.length>3072||/[\r\n]/.test(s))return;
     // Do not evict players on a burst of queued movement after a network stall.
     if(++p.ops>160)return;
     if(p.ops>50&&(s[0]==="M"||s[0]==="F"))return;
@@ -164,7 +203,7 @@ export class ClassicArena extends DurableObject{
     }
     if(op==="A"||op==="W"&&p.ready){
       if(op==="A"&&!p.ready){
-        p.ready=true;send(p,"A"+r.members.size+"|"+r.args[3]);
+        p.ready=true;this.save(r);send(p,"A"+r.members.size+"|"+r.args[3]);
         // Announce once per room admission, never on roster refresh or respawn.
         for(const peer of r.members)if(peer.ready)send(peer,"N"+p.name);
       }else if(now-(p.snapshotAt||0)<1500)return;
@@ -205,6 +244,7 @@ export class ClassicArena extends DurableObject{
       p.motion=null;
       p.spawned=true;
       p.avatar="P"+p.n+"|"+p.name+"|"+(int(a[2],255)?a[2]:0)+"|"+(int(a[3],255)?a[3]:0)+"|"+JSON.stringify(clean);
+      this.save(r);
       for(const other of r.members)if(other.ready)avatar(other,p);
     }
     if(!p.avatar)return;
@@ -232,7 +272,8 @@ export class ClassicArena extends DurableObject{
           send(u,"V"+(killer.originalName||killer.name)+"|"+(p.originalName||p.name));
         }
       }
-      broadcast(r,"D"+p.n)
+      this.save(r);broadcast(r,"D"+p.n)
     }
   }
 }
+
